@@ -1,0 +1,202 @@
+name: internetarchive
+title: internetarchive
+summary: The ia command, which searches, downloads and uploads items on the Internet Archive (archive.org) and edits their metadata.
+homepage: https://github.com/jjjake/internetarchive
+# internetarchive is AGPL-3.0-only, certifi MPL-2.0, tqdm MPL-2.0 and MIT,
+# requests Apache-2.0, idna, jsonpatch and jsonpointer BSD-3-Clause, urllib3
+# and charset-normalizer MIT with code from Python under PSF-2.0. BSD-2-Clause
+# and ISC are in the packages that pip vendors.
+license: AGPL-3.0-only AND MPL-2.0 AND MIT AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND PSF-2.0
+upstream:
+  source: pypi
+  project: internetarchive
+  tag-pattern: '^(\d+\.\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: 5.13.0
+  cooldown: 24h
+  publisher: jjjake/internetarchive
+image:
+  entrypoint: [ia]
+  cmd: [--help]
+  env: {PYTHONUNBUFFERED: "1"}
+test:
+  - |
+    ia --version > version.txt
+    if [ "$(cat version.txt)" != "$VERSION" ]; then
+      echo "expected '$VERSION', got:" >&2; cat version.txt >&2; exit 1
+    fi
+    ia --help > help.txt
+    grep -Fq 'Download files from archive.org' help.txt || { cat help.txt >&2; echo '--help does not list the download command' >&2; exit 1; }
+    /usr/local/lib/internetarchive/bin/python3 -m pip --disable-pip-version-check check > check.txt \
+      || { cat check.txt >&2; exit 1; }
+    # Keys come from the configuration file, or from the two variables when both are set.
+    printf '[s3]\naccess = file-key\nsecret = file-secret\n' > ia.ini
+    export IA_CONFIG_FILE="$PWD/ia.ini"
+    ia configure --print-auth-header > keys.txt
+    IA_ACCESS_KEY_ID=env-key IA_SECRET_ACCESS_KEY=env-secret ia configure --print-auth-header >> keys.txt
+    printf 'Authorization: LOW %s\n' file-key:file-secret env-key:env-secret > keys-want.txt
+    cmp keys-want.txt keys.txt || { cat keys.txt >&2; exit 1; }
+  - |
+    # A stand-in for archive.org, for this and the following tests. With
+    # --insecure ia asks for http:// URLs, and http_proxy sends those requests
+    # to this server. It logs each one with its Range and Authorization headers
+    # and the title of an upload.
+    cat > archive.py <<'EOF'
+    import hashlib, json, os, socketserver
+    from http.server import BaseHTTPRequestHandler
+    from urllib.parse import unquote, urlsplit
+
+    FILES = {'notes.txt': b'first line\nsecond line\n', 'scans/page 1.txt': b'page one\n',
+             'history/files/notes.txt.~1~': b'old\n'}
+    ITEMS = {'gone-item': [{'name': 'gone.txt', 'format': 'Text', 'size': '4'}], 'demo-item': [
+        {'name': name, 'format': 'Text', 'size': str(len(data)), 'md5': hashlib.md5(data).hexdigest()}
+        for name, data in FILES.items()]}
+
+    class Archive(BaseHTTPRequestHandler):
+        def reply(self, status, body=b''):
+            self.send_response(status)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Last-Modified', 'Thu, 01 Jan 2026 00:00:00 GMT')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            shown = [self.headers.get(name) for name in ('Range', 'Authorization', 'x-archive-meta00-title')]
+            with open('requests.txt', 'a') as log:
+                print(self.command, self.path, *filter(None, shown), file=log)
+            kind, item, *name = unquote(urlsplit(self.path).path)[1:].split('/', 2)
+            data = FILES.get(''.join(name))
+            if self.command == 'PUT':
+                with open('received.txt', 'wb') as out:
+                    out.write(body)
+                self.reply(200)
+            elif kind == 'services':
+                found = [{'identifier': name} for name in ITEMS]
+                self.reply(200, json.dumps({'items': found, 'total': len(found)}).encode())
+            elif kind == 'metadata':
+                known = {'metadata': {'identifier': item}, 'files': ITEMS[item]} if item in ITEMS else {}
+                self.reply(200, json.dumps(known).encode())
+            elif data is None:
+                self.reply(404)
+            elif 'Range' in self.headers:
+                first, last = self.headers['Range'].removeprefix('bytes=').split('-')
+                self.reply(206, data[int(first):int(last) + 1 if last else None])
+            else:
+                self.reply(200, data)
+
+        do_POST = do_PUT = do_GET
+
+    with socketserver.TCPServer(('127.0.0.1', 0), Archive) as server:
+        with open('port.new', 'w') as out:
+            print(server.server_address[1], file=out)
+        os.rename('port.new', 'port.txt')
+        server.serve_forever()
+    EOF
+    # The server picks a free port and writes port.txt once it listens. It is
+    # stopped when the test ends.
+    cat > start.sh <<'EOF'
+    rm -f port.txt requests.txt
+    python3 archive.py 2> server.log &
+    server=$!
+    trap 'kill "$server" 2> /dev/null || true' EXIT
+    i=0
+    until [ -s port.txt ]; do
+      i=$((i + 1))
+      if [ "$i" -gt 30 ]; then echo 'the test server did not start:' >&2; cat server.log >&2; exit 1; fi
+      sleep 1
+    done
+    http_proxy="http://127.0.0.1:$(cat port.txt)"
+    export http_proxy
+    # same WANT GOT: fails when the two files differ, and shows both.
+    same() {
+      if ! cmp -s "$1" "$2"; then
+        echo "expected in $2:" >&2; cat "$1" >&2; echo 'got:' >&2; cat "$2" server.log >&2; exit 1
+      fi
+    }
+    EOF
+    # shellcheck disable=SC1091
+    . ./start.sh
+    ia --insecure list demo-item > list.txt
+    printf '%s\n' notes.txt 'scans/page 1.txt' 'history/files/notes.txt.~1~' > list-want.txt
+    same list-want.txt list.txt
+  - |
+    # shellcheck disable=SC1091
+    . ./start.sh
+    {
+      ia --insecure list demo-item --glob '*.txt' --columns name,size
+      ia --insecure metadata demo-item --formats
+      ia --insecure search title:demo --itemlist
+    } > queries.txt
+    printf 'notes.txt\t23\nscans/page 1.txt\t9\nText\ngone-item\ndemo-item\n' > queries-want.txt
+    same queries-want.txt queries.txt
+    ia --insecure metadata --exists demo-item
+    rc=0; ia --insecure metadata --exists no-such-item || rc=$?
+    if [ "$rc" != 1 ]; then echo "expected exit code 1 for no-such-item, got $rc" >&2; exit 1; fi
+    printf '%s\n' 'GET http://archive.org/metadata/demo-item?extended_err=1' \
+      'GET http://archive.org/metadata/demo-item?extended_err=1' \
+      'POST http://archive.org/services/search/v1/scrape?q=title%3Ademo&count=10000' \
+      'GET http://archive.org/metadata/demo-item?extended_err=1' \
+      'GET http://archive.org/metadata/no-such-item?extended_err=1' > requests-want.txt
+    same requests-want.txt requests.txt
+  - |
+    # shellcheck disable=SC1091
+    . ./start.sh
+    has() { grep -Fq "$1" "$2" || { echo "expected '$1' in $2:" >&2; cat "$2" >&2; exit 1; }; }
+    printf 'first line\nsecond line\n' > notes-want.txt
+    printf 'page one\n' > page-want.txt
+    ia --insecure download demo-item --dry-run > urls.txt
+    printf 'http://archive.org/download/demo-item/%s\n' notes.txt 'scans/page%201.txt' > urls-want.txt
+    same urls-want.txt urls.txt
+    # Files keep the time of the original. The history directory is left out.
+    ia --insecure download demo-item
+    same notes-want.txt demo-item/notes.txt
+    same page-want.txt 'demo-item/scans/page 1.txt'
+    if [ "$(stat -c %Y demo-item/notes.txt)" != 1767225600 ] || [ -e demo-item/history ]; then
+      echo 'expected notes.txt with the time 1767225600 and no history directory:' >&2; ls -lR demo-item >&2; exit 1
+    fi
+    ia --insecure download demo-item 2> again.txt
+    has 'skipping demo-item/notes.txt, file already exists based on length and date.' again.txt
+    # The rest of an incomplete file is fetched, and ia checks the MD5 sum of the whole.
+    printf 'first line\n' > demo-item/notes.txt
+    : > requests.txt
+    ia --insecure download demo-item notes.txt
+    same notes-want.txt demo-item/notes.txt
+    printf 'GET http://archive.org/%s\n' 'metadata/demo-item?extended_err=1' \
+      'download/demo-item/notes.txt?cnt=0 bytes=11-' > requests-want.txt
+    same requests-want.txt requests.txt
+    # --checksum finds a changed file of the same size and fetches it again.
+    printf 'FIRST line\nsecond line\n' > demo-item/notes.txt
+    ia --insecure download demo-item --checksum 2> checksum.txt
+    same notes-want.txt demo-item/notes.txt
+    has 'skipping demo-item/scans/page 1.txt, file already exists based on checksum.' checksum.txt
+    ia --insecure download demo-item notes.txt --stdout --range 0-4,11-16 > range.txt
+    printf firstsecond > range-want.txt
+    same range-want.txt range.txt
+    # A failed file gives exit code 1, an item that does not exist gives 0.
+    rc=0; ia --insecure download gone-item --retries 1 2> gone.txt || rc=$?
+    has 'error downloading file gone-item/gone.txt, exception raised: 404 Client Error' gone.txt
+    if [ "$rc" != 1 ]; then echo "expected exit code 1 for gone-item, got $rc" >&2; exit 1; fi
+    ia --insecure download no-such-item 2> none.txt
+    has 'skipping no-such-item, item does not exist.' none.txt
+  - |
+    # An upload goes to s3.us.archive.org with the keys from the variables.
+    # shellcheck disable=SC1091
+    . ./start.sh
+    printf 'uploaded text\n' > upload.txt
+    export IA_ACCESS_KEY_ID=key IA_SECRET_ACCESS_KEY=secret
+    ia --insecure upload new-item upload.txt --metadata title:Notes
+    same upload.txt received.txt
+    printf '%s\n' 'GET http://archive.org/metadata/new-item?extended_err=1 LOW key:secret' \
+      'PUT http://s3.us.archive.org/new-item/upload.txt LOW key:secret Notes' > requests-want.txt
+    same requests-want.txt requests.txt
+examples:
+  - title: List the files of an item
+    command: docker run --rm ghcr.io/randomcontainers/internetarchive list nasa
+  - title: Download the JPEG files of an item into a directory named after it
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/internetarchive download nasa --glob '*.jpg'
+  - title: Search and print the identifiers of the items found
+    command: docker run --rm ghcr.io/randomcontainers/internetarchive search 'collection:nasa AND mediatype:image' --itemlist
+  - title: Upload a file to a new item, with the keys from the environment
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work:ro" -e IA_ACCESS_KEY_ID -e IA_SECRET_ACCESS_KEY ghcr.io/randomcontainers/internetarchive upload my-item scan.pdf --metadata title:"My scan" --metadata mediatype:texts
